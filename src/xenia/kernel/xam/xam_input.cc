@@ -80,6 +80,12 @@ dword_result_t XamInputGetCapabilitiesEx_entry(
     // should trap
   }
 
+  // A wireless microphone's motion sensor, which isn't emulated.
+  constexpr uint32_t kMicrophoneFlag = 0x20;
+  if (cvars::microphone_wireless && flags == kMicrophoneFlag) {
+    return X_ERROR_DEVICE_NOT_CONNECTED;
+  }
+
   uint32_t actual_user_index = user_index;
   if ((actual_user_index & XUserIndexAny) == XUserIndexAny ||
       (flags & X_INPUT_FLAG::X_INPUT_FLAG_ANY_USER)) {

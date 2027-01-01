@@ -85,14 +85,13 @@ dword_result_t MicDeviceRequest_entry(dword_t request_ptr) {
 }
 DECLARE_XBOXKRNL_EXPORT2(MicDeviceRequest, kNone, kImplemented, kHighFrequency);
 
-// The wireless microphone's counterpart. Its request block isn't known, so this
-// guesses that it's the USB one's and logs the first requests of each type.
+// The wireless microphone's counterpart. Logs the first requests of each type.
 dword_result_t RmcDeviceRequest_entry(dword_t request_ptr) {
   if (!request_ptr) {
     return X_STATUS_INVALID_PARAMETER;
   }
   constexpr uint32_t kLoggedPerType = 16;
-  constexpr uint32_t kLoggedWords = 16;
+  constexpr uint32_t kLoggedWords = 8;
   static std::array<std::atomic<uint32_t>, 64> logged;
   const uint8_t* request = kernel_memory()->TranslateVirtual(request_ptr);
   const uint16_t type = xe::load_and_swap<uint16_t>(request);
@@ -112,15 +111,16 @@ dword_result_t RmcDeviceRequest_entry(dword_t request_ptr) {
     }
     return X_STATUS_DEVICE_NOT_CONNECTED;
   }
-  const X_STATUS status =
-      kernel_state()->usb_microphone(device_index)->SubmitRequest(request_ptr);
+  const X_STATUS status = kernel_state()
+                              ->usb_microphone(device_index)
+                              ->SubmitWirelessRequest(request_ptr);
   if (log) {
     XELOGI("RmcDeviceRequest: type {} slot {} status {:08X}:{}", type,
            device_index, status, words);
   }
   return status;
 }
-DECLARE_XBOXKRNL_EXPORT2(RmcDeviceRequest, kNone, kSketchy, kHighFrequency);
+DECLARE_XBOXKRNL_EXPORT2(RmcDeviceRequest, kNone, kImplemented, kHighFrequency);
 
 // Event tracing. A producer tests the mask of enabled events at +8 of its
 // registration before it logs. Nothing collects the events here. The

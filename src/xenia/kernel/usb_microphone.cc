@@ -12,16 +12,19 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <utility>
 
 #include "xenia/base/clock.h"
 #include "xenia/base/cvar.h"
+#include "xenia/base/logging.h"
 #include "xenia/base/math.h"
 #include "xenia/base/profiling.h"
 #include "xenia/cpu/processor.h"
 #include "xenia/helper/sdl/sdl_microphone.h"
 #include "xenia/kernel/kernel_state.h"
+#include "xenia/kernel/user_module.h"
 
 DEFINE_transient_string(
     microphone, "",
@@ -34,8 +37,8 @@ DEFINE_transient_string(
     "the second player. Empty for none.",
     "HID");
 DEFINE_bool(microphone_wireless, false,
-            "Experimental: games see the USB microphones as Xbox 360 Wireless "
-            "Microphones, and what they request from them is logged.",
+            "Games see the USB microphones as Xbox 360 Wireless Microphones, "
+            "which Lips and Lips: Number One Hits need.",
             "HID");
 
 namespace xe {
@@ -114,6 +117,46 @@ struct X_MIC_REQUEST {
   };
 };
 static_assert_size(X_MIC_REQUEST, 0x34);
+
+enum X_RMC_REQUEST_TYPE : uint16_t {
+  X_RMC_REQUEST_GET_STATE = 0x0,
+  X_RMC_REQUEST_START = 0x1,
+  X_RMC_REQUEST_STOP = 0x2,
+  X_RMC_REQUEST_GET_VOLUME = 0x5,
+  X_RMC_REQUEST_SET_VOLUME = 0x6,
+  X_RMC_REQUEST_READ = 0x7,
+  X_RMC_REQUEST_GET_CAPABILITIES = 0x9,
+};
+
+constexpr uint32_t kMaxWirelessPacketsPerRead = 8;
+
+// Titles allocate only as much as the request type needs.
+struct X_RMC_REQUEST {
+  xe::be<uint16_t> type;          // 0x00
+  xe::be<uint16_t> device_index;  // 0x02
+  union {
+    xe::be<uint32_t> state;    // 0x04
+    xe::be<uint32_t> context;  // 0x04
+  };
+  union {
+    xe::be<uint32_t> completion_ptr;  // 0x08
+    struct {
+      uint8_t unk_08[2];  // 0x08
+      uint8_t unk_0A;     // 0x0A
+    } capabilities;
+  };
+  xe::be<int16_t> volume;                                        // 0x0C
+  uint8_t unk_0E[6];                                             // 0x0E
+  xe::be<uint32_t> buffer_ptr;                                   // 0x14
+  xe::be<uint32_t> packet_count;                                 // 0x18
+  xe::be<uint32_t> packet_statuses[kMaxWirelessPacketsPerRead];  // 0x1C
+};
+static_assert_size(X_RMC_REQUEST, 0x3C);
+
+// In 1/256 dB, the range and the initial value being the XMic library's.
+constexpr int16_t kMinimumWirelessVolume = -0x0C00;
+constexpr int16_t kMaximumWirelessVolume = 0x2340;
+constexpr int16_t kDefaultWirelessVolume = 0x0D80;
 
 constexpr uint8_t kDpcProcessor = 2;
 
@@ -210,6 +253,53 @@ X_STATUS UsbMicrophone::SubmitRequest(uint32_t request_ptr) {
     } else {
       requests_.push_back(queued);
     }
+  }
+  kernel_state_->StartProcessorDpcThread(kDpcProcessor);
+  QueueDpc();
+  return X_STATUS_PENDING;
+}
+
+X_STATUS UsbMicrophone::SubmitWirelessRequest(uint32_t request_ptr) {
+  auto request =
+      kernel_state_->memory()->TranslateVirtual<X_RMC_REQUEST*>(request_ptr);
+  const uint16_t type = request->type;
+  const uint16_t device_index = request->device_index;
+  if (device_index >= XUserMaxUserCount) {
+    return X_STATUS_INVALID_PARAMETER;
+  }
+  // These two complete right away and have no routine.
+  if (type == X_RMC_REQUEST_GET_STATE) {
+    request->state = static_cast<uint32_t>(
+        device_index == device_index_ ? QueryState() : State::kUnplugged);
+    return X_STATUS_SUCCESS;
+  }
+  if (type == X_RMC_REQUEST_GET_CAPABILITIES) {
+    request->capabilities.unk_0A = 0xFF;
+    return X_STATUS_SUCCESS;
+  }
+  switch (type) {
+    case X_RMC_REQUEST_READ: {
+      const QueuedRead read = {request_ptr, request->buffer_ptr,
+                               request->packet_count, true};
+      if (!read.packet_count ||
+          read.packet_count > kMaxWirelessPacketsPerRead) {
+        return X_STATUS_INVALID_PARAMETER;
+      }
+      std::lock_guard lock(mutex_);
+      reads_.push_back(read);
+      break;
+    }
+    case X_RMC_REQUEST_START:
+    case X_RMC_REQUEST_STOP:
+    case X_RMC_REQUEST_GET_VOLUME:
+    case X_RMC_REQUEST_SET_VOLUME: {
+      const QueuedRequest queued = {request_ptr, type, device_index, true};
+      std::lock_guard lock(mutex_);
+      requests_.push_back(queued);
+      break;
+    }
+    default:
+      return X_STATUS_INVALID_DEVICE_REQUEST;
   }
   kernel_state_->StartProcessorDpcThread(kDpcProcessor);
   QueueDpc();
@@ -328,8 +418,11 @@ void UsbMicrophone::RunDpc(cpu::ppc::PPCContext* context) {
       continue;
     }
     const uint32_t routine =
-        context->TranslateVirtual<X_MIC_REQUEST*>(completion->request_ptr)
-            ->completion_ptr;
+        completion->wireless
+            ? context->TranslateVirtual<X_RMC_REQUEST*>(completion->request_ptr)
+                  ->completion_ptr
+            : context->TranslateVirtual<X_MIC_REQUEST*>(completion->request_ptr)
+                  ->completion_ptr;
     if (!routine) {
       continue;
     }
@@ -364,8 +457,11 @@ std::optional<UsbMicrophone::Completion> UsbMicrophone::NextCompletion() {
       CloseDevice(0);
       break;
     }
-    if (auto status = RunRequest(queued)) {
-      return Completion{queued.request_ptr, *status};
+    if (auto status =
+            queued.wireless ? RunWirelessRequest(queued) : RunRequest(queued)) {
+      Completion completion = {queued.request_ptr, *status};
+      completion.wireless = queued.wireless;
+      return completion;
     }
   }
   return NextReadCompletion();
@@ -381,6 +477,12 @@ std::optional<UsbMicrophone::Completion> UsbMicrophone::NextReadCompletion() {
       return std::nullopt;
     }
     read = reads_.front();
+  }
+  if (read.wireless) {
+    return NextWirelessReadCompletion();
+  }
+  {
+    std::lock_guard lock(mutex_);
     if (state_ != State::kStreaming) {
       reads_.pop_front();
       return Completion{read.request_ptr, X_STATUS_INVALID_DEVICE_STATE};
@@ -498,6 +600,139 @@ std::optional<X_STATUS> UsbMicrophone::RunRequest(const QueuedRequest& queued) {
   }
 }
 
+std::optional<X_STATUS> UsbMicrophone::RunWirelessRequest(
+    const QueuedRequest& queued) {
+  State state;
+  {
+    std::lock_guard lock(mutex_);
+    state = state_;
+  }
+  if (queued.device_index != device_index_ || state == State::kUnplugged) {
+    return X_STATUS_INVALID_DEVICE_STATE;
+  }
+  auto request = kernel_state_->memory()->TranslateVirtual<X_RMC_REQUEST*>(
+      queued.request_ptr);
+  switch (queued.type) {
+    case X_RMC_REQUEST_START: {
+      if (!ChangeState(State::kPluggedIn, State::kOpening)) {
+        return X_STATUS_INVALID_DEVICE_STATE;
+      }
+      wireless_volume_ = kDefaultWirelessVolume;
+      uint32_t device_id;
+      {
+        std::lock_guard lock(mutex_);
+        device_id = device_id_;
+      }
+      PostDeviceCall(
+          queued.request_ptr,
+          [this, device_id]() {
+            bool opened = encoder_.has_tables();
+            if (!opened) {
+              if (auto module = kernel_state_->GetExecutableModule()) {
+                auto xex = module->xex_module();
+                opened = xex && encoder_.LoadTables(
+                                    kernel_state_->memory()->TranslateVirtual(
+                                        xex->base_address()),
+                                    xex->image_size());
+              }
+              XELOGI("Wireless microphone {}: {} the game's audio decoder",
+                     device_index_, opened ? "found" : "can't find");
+            }
+            encoder_.Reset();
+            opened = opened &&
+                     microphone_->Open(device_id,
+                                       WirelessMicrophoneEncoder::kSampleRate,
+                                       [this]() { QueueDpc(); });
+            ChangeState(State::kOpening,
+                        opened ? State::kStreaming : State::kFailed);
+            return opened ? X_STATUS_SUCCESS : X_STATUS_IO_DEVICE_ERROR;
+          },
+          true);
+      return std::nullopt;
+    }
+    case X_RMC_REQUEST_STOP:
+      // It stays connected, unlike after a USB microphone's reset.
+      if (!ChangeState(State::kStreaming, State::kStarted) &&
+          !ChangeState(State::kFailed, State::kStarted)) {
+        return X_STATUS_SUCCESS;
+      }
+      PostDeviceCall(
+          queued.request_ptr,
+          [this]() {
+            microphone_->Close();
+            ChangeState(State::kStarted, State::kPluggedIn);
+            return X_STATUS_SUCCESS;
+          },
+          true);
+      return std::nullopt;
+    case X_RMC_REQUEST_GET_VOLUME:
+      request->volume = wireless_volume_;
+      return X_STATUS_SUCCESS;
+    case X_RMC_REQUEST_SET_VOLUME:
+      wireless_volume_ =
+          std::clamp(int16_t(request->volume), kMinimumWirelessVolume,
+                     kMaximumWirelessVolume);
+      return X_STATUS_SUCCESS;
+    default:
+      return X_STATUS_INVALID_DEVICE_REQUEST;
+  }
+}
+
+std::optional<UsbMicrophone::Completion>
+UsbMicrophone::NextWirelessReadCompletion() {
+  constexpr uint32_t kPacketSamples = WirelessMicrophoneEncoder::kPacketSamples;
+  constexpr uint32_t kLoggedPackets = 1250;
+  QueuedRead read;
+  int16_t samples[kMaxWirelessPacketsPerRead * kPacketSamples];
+  X_STATUS status = X_STATUS_SUCCESS;
+  {
+    std::lock_guard lock(mutex_);
+    read = reads_.front();
+    if (state_ != State::kStreaming) {
+      status = X_STATUS_INVALID_DEVICE_STATE;
+    } else if (!microphone_->Read(samples,
+                                  read.packet_count * kPacketSamples)) {
+      return std::nullopt;
+    }
+    reads_.pop_front();
+  }
+
+  auto memory = kernel_state_->memory();
+  auto request = memory->TranslateVirtual<X_RMC_REQUEST*>(read.request_ptr);
+  // Titles go by the packets' statuses, even if the request failed.
+  for (uint32_t i = 0; i < read.packet_count; ++i) {
+    request->packet_statuses[i] = status;
+  }
+  Completion completion = {read.request_ptr, status};
+  completion.wireless = true;
+  if (status != X_STATUS_SUCCESS) {
+    return completion;
+  }
+
+  const float gain =
+      std::pow(10.0f, (wireless_volume_ - kDefaultWirelessVolume) /
+                          (20.0f * static_cast<float>(kVolumeUnit)));
+  for (uint32_t i = 0; i < read.packet_count * kPacketSamples; ++i) {
+    wireless_peak_ = std::max(wireless_peak_, std::abs(int32_t(samples[i])));
+    samples[i] = static_cast<int16_t>(
+        std::clamp(samples[i] * gain, -32768.0f, 32767.0f));
+  }
+  auto buffer = memory->TranslateVirtual(read.buffer_ptr);
+  for (uint32_t i = 0; i < read.packet_count; ++i) {
+    encoder_.Encode(&samples[i * kPacketSamples],
+                    buffer + i * WirelessMicrophoneEncoder::kPacketSize);
+  }
+  wireless_packets_ += read.packet_count;
+  if (wireless_packets_ >= kLoggedPackets) {
+    XELOGI("Wireless microphone {}: sent {} packets, peak {} of 32768, {} dB",
+           device_index_, wireless_packets_, wireless_peak_,
+           wireless_volume_ / 256.0f);
+    wireless_packets_ = 0;
+    wireless_peak_ = 0;
+  }
+  return completion;
+}
+
 X_STATUS UsbMicrophone::RunControlTransfer(X_MIC_REQUEST* request) {
   auto& control = request->control;
   if (control.value != kVolumeControl || control.length != sizeof(int16_t)) {
@@ -526,17 +761,19 @@ X_STATUS UsbMicrophone::RunControlTransfer(X_MIC_REQUEST* request) {
 }
 
 void UsbMicrophone::PostDeviceCall(uint32_t request_ptr,
-                                   std::function<X_STATUS()> fn) {
+                                   std::function<X_STATUS()> fn,
+                                   bool wireless) {
   {
     std::lock_guard lock(mutex_);
     device_call_pending_ = true;
   }
   kernel_state_->guest_scheduler()->PostHostCall(
-      [this, request_ptr, fn = std::move(fn)]() {
+      [this, request_ptr, wireless, fn = std::move(fn)]() {
         const X_STATUS status = fn();
         {
           std::lock_guard lock(mutex_);
           device_call_completion_ = Completion{request_ptr, status};
+          device_call_completion_->wireless = wireless;
         }
         QueueDpc();
       },

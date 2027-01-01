@@ -20,6 +20,7 @@
 #include <string>
 
 #include "xenia/cpu/ppc/ppc_context.h"
+#include "xenia/kernel/wireless_microphone_codec.h"
 #include "xenia/xbox.h"
 
 namespace xe {
@@ -32,6 +33,7 @@ namespace kernel {
 
 class KernelState;
 struct X_MIC_REQUEST;
+struct X_RMC_REQUEST;
 
 // A USB microphone titles drive through MicDeviceRequest, recording from the
 // host device the |microphone| setting names. Requests other than a state query
@@ -54,6 +56,10 @@ class UsbMicrophone {
 
   X_STATUS SubmitRequest(uint32_t request_ptr);
 
+  // The same microphone as an Xbox 360 Wireless Microphone, which titles drive
+  // through RmcDeviceRequest. It sends 8 ms packets of compressed speech.
+  X_STATUS SubmitWirelessRequest(uint32_t request_ptr);
+
  private:
   // Titles read these values from a state query.
   enum class State : uint32_t {
@@ -70,11 +76,13 @@ class UsbMicrophone {
     uint32_t request_ptr;
     uint16_t type;
     uint16_t device_index;
+    bool wireless = false;
   };
   struct QueuedRead {
     uint32_t request_ptr;
     uint32_t buffer_ptr;
     uint32_t packet_count;
+    bool wireless = false;
   };
   struct Completion {
     uint32_t request_ptr;
@@ -83,6 +91,7 @@ class UsbMicrophone {
     uint32_t packet_statuses_ptr = 0;
     uint32_t packet_lengths_ptr = 0;
     uint32_t frame = 0;
+    bool wireless = false;
   };
 
   State QueryState();
@@ -100,10 +109,13 @@ class UsbMicrophone {
 
   // Nothing if the request completes later, from a device call.
   std::optional<X_STATUS> RunRequest(const QueuedRequest& queued);
+  std::optional<X_STATUS> RunWirelessRequest(const QueuedRequest& queued);
+  std::optional<Completion> NextWirelessReadCompletion();
   X_STATUS RunControlTransfer(X_MIC_REQUEST* request);
   // Runs |fn| on a host thread and completes the request with its result. Later
   // requests other than reads wait for it.
-  void PostDeviceCall(uint32_t request_ptr, std::function<X_STATUS()> fn);
+  void PostDeviceCall(uint32_t request_ptr, std::function<X_STATUS()> fn,
+                      bool wireless = false);
   // Closes the device and completes |request_ptr| if it isn't zero.
   void CloseDevice(uint32_t request_ptr);
 
@@ -135,6 +147,11 @@ class UsbMicrophone {
   uint32_t packet_size_ = 0;
   uint32_t packet_samples_ = 0;
   int16_t volume_ = 0;
+  int16_t wireless_volume_ = 0;
+  WirelessMicrophoneEncoder encoder_;
+  // For the log.
+  uint32_t wireless_packets_ = 0;
+  int32_t wireless_peak_ = 0;
 };
 
 }  // namespace kernel
