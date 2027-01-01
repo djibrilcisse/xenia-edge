@@ -19,6 +19,8 @@
 #include "xenia/ui/virtual_key.h"
 #include "xenia/xbox.h"
 
+DECLARE_bool(microphone_wireless);
+
 namespace xe {
 namespace kernel {
 namespace xam {
@@ -300,9 +302,19 @@ X_HRESULT_result_t XamUserGetDeviceContext_entry(dword_t user_index,
   *out_ptr = 0;
   if (kernel_state()->xam_state()->IsUserSignedIn(user_index) ||
       (user_index & XUserIndexAny) == XUserIndexAny) {
+    // The second player gets the second microphone if there's one, and everyone
+    // else the first. The low bits are the microphone's device slot.
+    uint32_t microphone = 0;
     if (device_type == X_USER_DEVICE_CLASS::DEVICE_CLASS_MIC &&
-        kernel_state()->usb_microphone()->IsPluggedIn()) {
-      *out_ptr = X_USER_DEVICE_TYPE::DEVICE_TYPE_MIC_2;
+        user_index == 1 && kernel_state()->usb_microphone(1)->IsPluggedIn()) {
+      microphone = 1;
+    }
+    if (device_type == X_USER_DEVICE_CLASS::DEVICE_CLASS_MIC &&
+        kernel_state()->usb_microphone(microphone)->IsPluggedIn()) {
+      *out_ptr =
+          (cvars::microphone_wireless ? X_USER_DEVICE_TYPE::DEVICE_TYPE_MIC_1
+                                      : X_USER_DEVICE_TYPE::DEVICE_TYPE_MIC_2) |
+          microphone;
     } else {
       *out_ptr = (uint32_t)user_index;
     }

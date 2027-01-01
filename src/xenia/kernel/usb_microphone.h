@@ -33,16 +33,19 @@ namespace kernel {
 class KernelState;
 struct X_MIC_REQUEST;
 
-// The USB microphone titles drive through MicDeviceRequest, recording from the
+// A USB microphone titles drive through MicDeviceRequest, recording from the
 // host device the |microphone| setting names. Requests other than a state query
 // complete through the guest routine they name, on the DPC thread of
 // processor 2.
 class UsbMicrophone {
  public:
-  explicit UsbMicrophone(KernelState* kernel_state);
+  // How many can be plugged in at once, each in its own device slot.
+  static constexpr uint16_t kCount = 2;
+
+  UsbMicrophone(KernelState* kernel_state, uint16_t device_index);
   ~UsbMicrophone();
 
-  // Changes the |microphone| setting to another host device until edge closes,
+  // Changes the microphone's setting to another host device until edge closes,
   // or to none if |device_name| is empty. Titles see the microphone being
   // replugged.
   void SelectDevice(const std::string& device_name);
@@ -104,7 +107,11 @@ class UsbMicrophone {
   // Closes the device and completes |request_ptr| if it isn't zero.
   void CloseDevice(uint32_t request_ptr);
 
+  // The setting naming this microphone's host device.
+  const std::string& device_setting() const;
+
   KernelState* kernel_state_;
+  const uint16_t device_index_;
   uint32_t packet_results_ptr_ = 0;
   std::atomic<bool> dpc_queued_ = false;
 

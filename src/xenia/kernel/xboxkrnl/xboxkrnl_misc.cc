@@ -9,6 +9,11 @@
 
 #include <memory>
 
+#include <array>
+#include <atomic>
+#include <string>
+
+#include "third_party/fmt/include/fmt/format.h"
 #include "xenia/base/math.h"
 #include "xenia/cpu/lzx.h"
 #include "xenia/kernel/usb_microphone.h"
@@ -16,6 +21,8 @@
 #include "xenia/kernel/xboxkrnl/xboxkrnl_private.h"
 #include "xenia/kernel/xthread.h"
 #include "xenia/xbox.h"
+
+DECLARE_bool(microphone_wireless);
 
 namespace xe {
 namespace kernel {
@@ -69,9 +76,51 @@ dword_result_t MicDeviceRequest_entry(dword_t request_ptr) {
   if (!request_ptr) {
     return X_STATUS_INVALID_PARAMETER;
   }
-  return kernel_state()->usb_microphone()->SubmitRequest(request_ptr);
+  // Every request names its device slot after its type.
+  const uint16_t device_index = xe::load_and_swap<uint16_t>(
+      kernel_memory()->TranslateVirtual(request_ptr + 2));
+  return kernel_state()
+      ->usb_microphone(device_index)
+      ->SubmitRequest(request_ptr);
 }
 DECLARE_XBOXKRNL_EXPORT2(MicDeviceRequest, kNone, kImplemented, kHighFrequency);
+
+// The wireless microphone's counterpart. Its request block isn't known, so this
+// guesses that it's the USB one's and logs the first requests of each type.
+dword_result_t RmcDeviceRequest_entry(dword_t request_ptr) {
+  if (!request_ptr) {
+    return X_STATUS_INVALID_PARAMETER;
+  }
+  constexpr uint32_t kLoggedPerType = 16;
+  constexpr uint32_t kLoggedWords = 16;
+  static std::array<std::atomic<uint32_t>, 64> logged;
+  const uint8_t* request = kernel_memory()->TranslateVirtual(request_ptr);
+  const uint16_t type = xe::load_and_swap<uint16_t>(request);
+  const uint16_t device_index = xe::load_and_swap<uint16_t>(request + 2);
+  const bool log = logged[type % logged.size()]++ < kLoggedPerType;
+  std::string words;
+  if (log) {
+    for (uint32_t i = 0; i < kLoggedWords; ++i) {
+      words +=
+          fmt::format(" {:08X}", xe::load_and_swap<uint32_t>(request + i * 4));
+    }
+  }
+  if (!cvars::microphone_wireless) {
+    if (log) {
+      XELOGI("RmcDeviceRequest: off, type {} slot {}:{}", type, device_index,
+             words);
+    }
+    return X_STATUS_DEVICE_NOT_CONNECTED;
+  }
+  const X_STATUS status =
+      kernel_state()->usb_microphone(device_index)->SubmitRequest(request_ptr);
+  if (log) {
+    XELOGI("RmcDeviceRequest: type {} slot {} status {:08X}:{}", type,
+           device_index, status, words);
+  }
+  return status;
+}
+DECLARE_XBOXKRNL_EXPORT2(RmcDeviceRequest, kNone, kSketchy, kHighFrequency);
 
 // Event tracing. A producer tests the mask of enabled events at +8 of its
 // registration before it logs. Nothing collects the events here. The

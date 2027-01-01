@@ -90,7 +90,11 @@ KernelState::KernelState(Emulator* emulator)
 
   xenia_assert(fixed_alloc_worked);
 
-  usb_microphone_ = std::make_unique<UsbMicrophone>(this);
+  static_assert(UsbMicrophone::kCount ==
+                std::tuple_size_v<decltype(usb_microphones_)>);
+  for (uint16_t i = 0; i < UsbMicrophone::kCount; ++i) {
+    usb_microphones_[i] = std::make_unique<UsbMicrophone>(this, i);
+  }
   usb_camera_ = std::make_unique<UsbCamera>(this);
   voice_headset_ = std::make_unique<VoiceHeadset>(this);
 }
@@ -109,7 +113,9 @@ KernelState::~KernelState() {
   // Guest code may have re-armed one since.
   XTimer::CancelAll();
   // Their capture and playback threads queue DPCs.
-  usb_microphone_.reset();
+  for (auto& microphone : usb_microphones_) {
+    microphone.reset();
+  }
   usb_camera_.reset();
   voice_headset_.reset();
   for (auto& dpcs : processor_dpcs_) {

@@ -9,7 +9,10 @@
 
 #include "xenia/helper/sdl/sdl_helper.h"
 
+#include <algorithm>
 #include <mutex>
+#include <string>
+#include <vector>
 
 #include "xenia/base/assert.h"
 #include "xenia/base/logging.h"
@@ -59,6 +62,17 @@ bool SDLHelper::InitAudio() { return InitSubsystem(SDL_INIT_AUDIO, "audio"); }
 
 void SDLHelper::QuitAudio() { QuitSubsystem(SDL_INIT_AUDIO); }
 
+// Numbers a device named the same as ones before it, so that each of several
+// identical devices can be selected.
+static std::string UniqueDeviceName(const std::vector<std::string>& names,
+                                    const char* name) {
+  std::string unique = name;
+  for (int i = 2; std::ranges::find(names, unique) != names.end(); ++i) {
+    unique = std::string(name) + " #" + std::to_string(i);
+  }
+  return unique;
+}
+
 std::vector<std::string> SDLHelper::GetAudioDeviceNames(bool recording) {
   std::vector<std::string> names;
   int count = 0;
@@ -66,7 +80,7 @@ std::vector<std::string> SDLHelper::GetAudioDeviceNames(bool recording) {
                                          : SDL_GetAudioPlaybackDevices(&count);
   for (int i = 0; i < count; ++i) {
     if (const char* name = SDL_GetAudioDeviceName(devices[i])) {
-      names.emplace_back(name);
+      names.push_back(UniqueDeviceName(names, name));
     }
   }
   SDL_free(devices);
@@ -76,13 +90,16 @@ std::vector<std::string> SDLHelper::GetAudioDeviceNames(bool recording) {
 SDL_AudioDeviceID SDLHelper::FindAudioDevice(bool recording,
                                              const std::string& device_name) {
   SDL_AudioDeviceID found = 0;
+  std::vector<std::string> names;
   int count = 0;
   SDL_AudioDeviceID* devices = recording ? SDL_GetAudioRecordingDevices(&count)
                                          : SDL_GetAudioPlaybackDevices(&count);
   for (int i = 0; i < count && !found; ++i) {
-    const char* name = SDL_GetAudioDeviceName(devices[i]);
-    if (name && device_name == name) {
-      found = devices[i];
+    if (const char* name = SDL_GetAudioDeviceName(devices[i])) {
+      names.push_back(UniqueDeviceName(names, name));
+      if (device_name == names.back()) {
+        found = devices[i];
+      }
     }
   }
   SDL_free(devices);

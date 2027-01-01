@@ -214,6 +214,7 @@ DECLARE_string(network_nostr_relays);
 DECLARE_string(camera);
 DECLARE_string(headset_microphone);
 DECLARE_string(microphone);
+DECLARE_string(microphone_2);
 
 DEFINE_transient_bool(return_to_ui, false,
                       "Return to UI process when game exits. Set automatically "
@@ -390,7 +391,7 @@ bool IsLaunchOnlyArg(std::string_view arg) {
        {"--target=", "--launch_module=", "--launch_flags=", "--launch_data=",
         "--launch_xbox_disc=", "--launch_package=", "--launch_back_uri=",
         "--slot_bindings_passthrough=", "--boot_animation=", "--microphone=",
-        "--headset_microphone=", "--camera="}) {
+        "--microphone_2=", "--headset_microphone=", "--camera="}) {
     if (xe::utf8::starts_with(arg, name)) {
       return true;
     }
@@ -563,6 +564,15 @@ wxString HostDeviceLabel(kernel::HostDevice device,
     return wxString::Format(
         selected.connected ? _("Camera: %s") : _("Camera: %s (not connected)"),
         name);
+  }
+  if (device == kernel::HostDevice::kUsbMicrophone2) {
+    if (name.empty()) {
+      return _("Microphone 2: None");
+    }
+    return wxString::Format(selected.connected
+                                ? _("Microphone 2: %s")
+                                : _("Microphone 2: %s (not connected)"),
+                            name);
   }
   if (name.empty()) {
     return _("Microphone: None");
@@ -4135,7 +4145,8 @@ void EmulatorWindow::RefreshDevicesMenu() {
   std::vector<std::vector<kernel::HostDeviceChoice>> choices;
   for (const auto device :
        {HostDevice::kHeadsetMicrophone, HostDevice::kHeadsetOutput,
-        HostDevice::kUsbMicrophone, HostDevice::kCamera}) {
+        HostDevice::kUsbMicrophone, HostDevice::kUsbMicrophone2,
+        HostDevice::kCamera}) {
     choices.push_back(emulator_->host_devices()->GetChoices(device));
   }
   if (choices == devices_menu_choices_ && volume == devices_menu_volume_) {
@@ -4173,6 +4184,7 @@ void EmulatorWindow::RefreshDevicesMenu() {
   devices_menu_->AddChild(std::move(headset_entry));
 
   add_device_menu(devices_menu_, HostDevice::kUsbMicrophone);
+  add_device_menu(devices_menu_, HostDevice::kUsbMicrophone2);
   add_device_menu(devices_menu_, HostDevice::kCamera);
   window_->CompleteMainMenuItemsUpdate();
 }
@@ -4630,6 +4642,9 @@ bool EmulatorWindow::SpawnEmulatorProcess(
   }
   if (!cvars::microphone.empty()) {
     child_args.push_back("--microphone=" + cvars::microphone);
+  }
+  if (!cvars::microphone_2.empty()) {
+    child_args.push_back("--microphone_2=" + cvars::microphone_2);
   }
   if (!cvars::headset_microphone.empty()) {
     child_args.push_back("--headset_microphone=" + cvars::headset_microphone);

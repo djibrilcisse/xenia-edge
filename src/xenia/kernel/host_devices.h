@@ -26,6 +26,7 @@ enum class HostDevice {
   kHeadsetMicrophone,
   kHeadsetOutput,
   kUsbMicrophone,
+  kUsbMicrophone2,
   kCamera,
 };
 

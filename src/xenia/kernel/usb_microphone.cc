@@ -28,6 +28,15 @@ DEFINE_transient_string(
     "Name of the recording device games see as a USB microphone. "
     "Empty for none.",
     "HID");
+DEFINE_transient_string(
+    microphone_2, "",
+    "Name of the recording device games see as a second USB microphone, for "
+    "the second player. Empty for none.",
+    "HID");
+DEFINE_bool(microphone_wireless, false,
+            "Experimental: games see the USB microphones as Xbox 360 Wireless "
+            "Microphones, and what they request from them is logged.",
+            "HID");
 
 namespace xe {
 namespace kernel {
@@ -106,8 +115,6 @@ struct X_MIC_REQUEST {
 };
 static_assert_size(X_MIC_REQUEST, 0x34);
 
-// The only microphone takes the first of the console's device slots.
-constexpr uint16_t kDeviceIndex = 0;
 constexpr uint8_t kDpcProcessor = 2;
 
 // Titles query the state up to once per millisecond. Long enough for them to
@@ -159,14 +166,19 @@ static X_MIC_CAPABILITIES GetCapabilities() {
   return capabilities;
 }
 
-UsbMicrophone::UsbMicrophone(KernelState* kernel_state)
+UsbMicrophone::UsbMicrophone(KernelState* kernel_state, uint16_t device_index)
     : kernel_state_(kernel_state),
+      device_index_(device_index),
       packet_results_ptr_(kernel_state->memory()->SystemHeapAlloc(
           sizeof(X_MIC_PACKET_RESULTS))) {}
 
 UsbMicrophone::~UsbMicrophone() {
   microphone_.reset();
   kernel_state_->memory()->SystemHeapFree(packet_results_ptr_);
+}
+
+const std::string& UsbMicrophone::device_setting() const {
+  return device_index_ ? cvars::microphone_2 : cvars::microphone;
 }
 
 X_STATUS UsbMicrophone::SubmitRequest(uint32_t request_ptr) {
@@ -179,13 +191,13 @@ X_STATUS UsbMicrophone::SubmitRequest(uint32_t request_ptr) {
   }
   if (type == X_MIC_REQUEST_GET_STATE) {
     request->state = static_cast<uint32_t>(
-        device_index == kDeviceIndex ? QueryState() : State::kUnplugged);
+        device_index == device_index_ ? QueryState() : State::kUnplugged);
     return X_STATUS_SUCCESS;
   }
   if (type > X_MIC_REQUEST_GET_STRING) {
     return X_STATUS_INVALID_DEVICE_REQUEST;
   }
-  if (type == X_MIC_REQUEST_READ && device_index == kDeviceIndex) {
+  if (type == X_MIC_REQUEST_READ && device_index == device_index_) {
     const QueuedRead read = {request_ptr, request->read.buffer_ptr,
                              request->read.packet_count};
     std::lock_guard lock(mutex_);
@@ -208,10 +220,14 @@ void UsbMicrophone::SelectDevice(const std::string& device_name) {
   bool queue_dpc;
   {
     std::lock_guard lock(mutex_);
-    if (device_name == cvars::microphone) {
+    if (device_name == device_setting()) {
       return;
     }
-    OVERRIDE_PERSIST_string(microphone, device_name);
+    if (device_index_) {
+      OVERRIDE_PERSIST_string(microphone_2, device_name);
+    } else {
+      OVERRIDE_PERSIST_string(microphone, device_name);
+    }
     next_device_check_ms_ =
         Clock::QueryHostUptimeMillis() + kDeviceCheckIntervalMs;
     queue_dpc = Unplug();
@@ -235,7 +251,7 @@ UsbMicrophone::State UsbMicrophone::QueryState() {
       return state_;
     }
     next_device_check_ms_ = now + kDeviceCheckIntervalMs;
-    device_name = cvars::microphone;
+    device_name = device_setting();
     looking_for_microphone_ = true;
   }
   uint32_t device_id = 0;
@@ -257,7 +273,7 @@ UsbMicrophone::State UsbMicrophone::QueryState() {
     looking_for_microphone_ = false;
     if (state_ == State::kUnplugged) {
       // Another device may have been selected since.
-      if (device_id && device_name == cvars::microphone) {
+      if (device_id && device_name == device_setting()) {
         device_id_ = device_id;
         state_ = State::kPluggedIn;
       }
@@ -409,7 +425,7 @@ std::optional<X_STATUS> UsbMicrophone::RunRequest(const QueuedRequest& queued) {
     std::lock_guard lock(mutex_);
     state = state_;
   }
-  if (queued.device_index != kDeviceIndex || state == State::kUnplugged) {
+  if (queued.device_index != device_index_ || state == State::kUnplugged) {
     return X_STATUS_INVALID_DEVICE_STATE;
   }
   const bool running = state == State::kStarted || state == State::kStreaming;

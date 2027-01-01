@@ -24,6 +24,7 @@ DECLARE_string(camera);
 DECLARE_string(headset_microphone);
 DECLARE_string(headset_output);
 DECLARE_string(microphone);
+DECLARE_string(microphone_2);
 
 namespace xe {
 namespace kernel {
@@ -36,6 +37,8 @@ static const std::string& GetSelectedName(HostDevice device) {
       return cvars::headset_output;
     case HostDevice::kCamera:
       return cvars::camera;
+    case HostDevice::kUsbMicrophone2:
+      return cvars::microphone_2;
     default:
       return cvars::microphone;
   }
@@ -103,7 +106,10 @@ void HostDevices::Select(HostDevice device, const std::string& name) {
       kernel_state->voice_headset()->SelectOutput(name);
       break;
     case HostDevice::kUsbMicrophone:
-      kernel_state->usb_microphone()->SelectDevice(name);
+      kernel_state->usb_microphone(0)->SelectDevice(name);
+      break;
+    case HostDevice::kUsbMicrophone2:
+      kernel_state->usb_microphone(1)->SelectDevice(name);
       break;
     case HostDevice::kCamera:
       kernel_state->usb_camera()->SelectDevice(name);
