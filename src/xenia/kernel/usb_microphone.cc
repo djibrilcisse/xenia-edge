@@ -158,6 +158,10 @@ constexpr int16_t kMinimumWirelessVolume = -0x0C00;
 constexpr int16_t kMaximumWirelessVolume = 0x2340;
 constexpr int16_t kDefaultWirelessVolume = 0x0D80;
 
+// A host records in chunks longer than a packet. Titles that play the voice
+// back queue these, which keeps them from running out between two chunks.
+constexpr uint32_t kWirelessSilencePackets = 3;
+
 constexpr uint8_t kDpcProcessor = 2;
 
 // Titles query the state up to once per millisecond. Long enough for them to
@@ -618,6 +622,8 @@ std::optional<X_STATUS> UsbMicrophone::RunWirelessRequest(
         return X_STATUS_INVALID_DEVICE_STATE;
       }
       wireless_volume_ = kDefaultWirelessVolume;
+      wireless_silence_ = kWirelessSilencePackets;
+      wireless_last_read_ms_ = 0;
       uint32_t device_id;
       {
         std::lock_guard lock(mutex_);
@@ -690,6 +696,9 @@ UsbMicrophone::NextWirelessReadCompletion() {
     read = reads_.front();
     if (state_ != State::kStreaming) {
       status = X_STATUS_INVALID_DEVICE_STATE;
+    } else if (wireless_silence_ >= read.packet_count) {
+      wireless_silence_ -= read.packet_count;
+      std::memset(samples, 0, sizeof(samples));
     } else if (!microphone_->Read(samples,
                                   read.packet_count * kPacketSamples)) {
       return std::nullopt;
@@ -713,7 +722,9 @@ UsbMicrophone::NextWirelessReadCompletion() {
       std::pow(10.0f, (wireless_volume_ - kDefaultWirelessVolume) /
                           (20.0f * static_cast<float>(kVolumeUnit)));
   for (uint32_t i = 0; i < read.packet_count * kPacketSamples; ++i) {
-    wireless_peak_ = std::max(wireless_peak_, std::abs(int32_t(samples[i])));
+    const int32_t level = std::abs(int32_t(samples[i]));
+    wireless_peak_ = std::max(wireless_peak_, level);
+    wireless_clipped_samples_ += level >= 32767;
     samples[i] = static_cast<int16_t>(
         std::clamp(samples[i] * gain, -32768.0f, 32767.0f));
   }
@@ -722,12 +733,23 @@ UsbMicrophone::NextWirelessReadCompletion() {
     encoder_.Encode(&samples[i * kPacketSamples],
                     buffer + i * WirelessMicrophoneEncoder::kPacketSize);
   }
+  const uint64_t now = Clock::QueryHostUptimeMillis();
+  if (wireless_last_read_ms_) {
+    wireless_longest_gap_ms_ =
+        std::max(wireless_longest_gap_ms_, now - wireless_last_read_ms_);
+  }
+  wireless_last_read_ms_ = now;
   wireless_packets_ += read.packet_count;
   if (wireless_packets_ >= kLoggedPackets) {
-    XELOGI("Wireless microphone {}: sent {} packets, peak {} of 32768, {} dB",
-           device_index_, wireless_packets_, wireless_peak_,
-           wireless_volume_ / 256.0f);
+    XELOGI(
+        "Wireless microphone {}: sent {} packets, peak {}, {} samples clipped, "
+        "longest gap {} ms, {} dB",
+        device_index_, wireless_packets_, wireless_peak_,
+        wireless_clipped_samples_, wireless_longest_gap_ms_,
+        wireless_volume_ / 256.0f);
     wireless_packets_ = 0;
+    wireless_clipped_samples_ = 0;
+    wireless_longest_gap_ms_ = 0;
     wireless_peak_ = 0;
   }
   return completion;

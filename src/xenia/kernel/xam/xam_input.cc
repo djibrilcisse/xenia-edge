@@ -7,6 +7,12 @@
  ******************************************************************************
  */
 
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <cstddef>
+
+#include "xenia/base/clock.h"
 #include "xenia/base/logging.h"
 #include "xenia/emulator.h"
 #include "xenia/hid/input.h"
@@ -58,6 +64,87 @@ dword_result_t XamEnableInactivityProcessing_entry(dword_t inactivity_index,
 }
 DECLARE_XAM_EXPORT1(XamEnableInactivityProcessing, kInput, kStub);
 
+// Players 1 and 2 have a microphone each.
+static bool HasWirelessMicrophone(uint32_t user_index) {
+  return cvars::microphone_wireless && user_index < UsbMicrophone::kCount &&
+         kernel_state()->usb_microphone(user_index)->IsPluggedIn();
+}
+
+// A right trigger shakes the microphone of the controller's player, and player
+// 1's left trigger shakes player 2's, who may have no controller.
+static bool IsMicrophoneShaken(uint32_t user_index) {
+  auto input_system = kernel_state()->emulator()->input_system();
+  auto lock = input_system->lock();
+  X_INPUT_STATE state;
+  if (input_system->GetStateForUI(user_index,
+                                  X_INPUT_FLAG::X_INPUT_FLAG_GAMEPAD,
+                                  &state) == X_ERROR_SUCCESS &&
+      state.gamepad.right_trigger >
+          xe::hid::X_INPUT_GAMEPAD_TRIGGER_THRESHOLD) {
+    return true;
+  }
+  return user_index == 1 &&
+         input_system->GetStateForUI(0, X_INPUT_FLAG::X_INPUT_FLAG_GAMEPAD,
+                                     &state) == X_ERROR_SUCCESS &&
+         state.gamepad.left_trigger >
+             xe::hid::X_INPUT_GAMEPAD_TRIGGER_THRESHOLD;
+}
+
+struct X_INPUT_RAW_STATE {
+  // For a wireless microphone, its acceleration in g.
+  be<float> acceleration[3];   // 0x00
+  uint8_t unk_0C[0x14];        // 0x0C
+  uint8_t size;                // 0x20
+  uint8_t unk_21[3];           // 0x21
+  be<uint32_t> packet_number;  // 0x24
+};
+static_assert_size(X_INPUT_RAW_STATE, 0x28);
+
+dword_result_t XamInputRawState_entry(dword_t user_index, dword_t flags,
+                                      dword_t unk,
+                                      pointer_t<X_INPUT_RAW_STATE> state) {
+  if (!state) {
+    return X_ERROR_BAD_ARGUMENTS;
+  }
+  if (flags != X_INPUT_FLAG::X_INPUT_FLAG_MIC ||
+      !HasWirelessMicrophone(user_index)) {
+    return X_ERROR_DEVICE_NOT_CONNECTED;
+  }
+  static std::atomic<uint32_t> packet_number = 0;
+  // At rest, tilted towards the mouth.
+  float x = 0.0f, y = 0.7f, z = 0.7f;
+  const bool shaken = IsMicrophoneShaken(user_index);
+  if (shaken) {
+    constexpr float kShakesPerSecond = 5.0f;
+    constexpr float kStrength = 3.0f;
+    const float phase = float(Clock::QueryHostUptimeMillis() % 1000) / 1000.0f *
+                        kShakesPerSecond * 2.0f * 3.14159265f;
+    x += kStrength * std::sin(phase);
+    y += kStrength * std::sin(phase + 1.0f);
+    z += kStrength * std::sin(phase + 2.0f);
+  }
+  static std::array<std::atomic<bool>, UsbMicrophone::kCount> was_shaken;
+  if (was_shaken[user_index].exchange(shaken) != shaken) {
+    XELOGI("Wireless microphone {}: {}", uint32_t(user_index),
+           shaken ? "shaking" : "still");
+  }
+  state.Zero();
+  state->acceleration[0] = x;
+  state->acceleration[1] = y;
+  state->acceleration[2] = z;
+  state->size = offsetof(X_INPUT_RAW_STATE, size);
+  state->packet_number = ++packet_number;
+  return X_ERROR_SUCCESS;
+}
+DECLARE_XAM_EXPORT2(XamInputRawState, kInput, kSketchy, kHighFrequency);
+
+// Sets a wireless microphone's lights, among others.
+dword_result_t XamInputControl_entry(dword_t user_index, dword_t flags,
+                                     lpvoid_t control) {
+  return X_ERROR_SUCCESS;
+}
+DECLARE_XAM_EXPORT2(XamInputControl, kInput, kStub, kHighFrequency);
+
 dword_result_t XamInputGetCapabilitiesEx_entry(
     dword_t unk, dword_t user_index, dword_t flags,
     pointer_t<X_INPUT_CAPABILITIES_EX> caps) {
@@ -80,10 +167,14 @@ dword_result_t XamInputGetCapabilitiesEx_entry(
     // should trap
   }
 
-  // A wireless microphone's motion sensor, which isn't emulated.
-  constexpr uint32_t kMicrophoneFlag = 0x20;
-  if (cvars::microphone_wireless && flags == kMicrophoneFlag) {
-    return X_ERROR_DEVICE_NOT_CONNECTED;
+  if (flags == X_INPUT_FLAG::X_INPUT_FLAG_MIC) {
+    if (!HasWirelessMicrophone(user_index)) {
+      return X_ERROR_DEVICE_NOT_CONNECTED;
+    }
+    // What titles pick the layout of XamInputRawState's data by.
+    caps->type = 5;
+    caps->sub_type = 2;
+    return X_ERROR_SUCCESS;
   }
 
   uint32_t actual_user_index = user_index;

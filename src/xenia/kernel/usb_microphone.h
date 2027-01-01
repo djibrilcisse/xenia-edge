@@ -149,9 +149,14 @@ class UsbMicrophone {
   int16_t volume_ = 0;
   int16_t wireless_volume_ = 0;
   WirelessMicrophoneEncoder encoder_;
+  // Packets of silence left to send before the host's first samples.
+  uint32_t wireless_silence_ = 0;
   // For the log.
   uint32_t wireless_packets_ = 0;
   int32_t wireless_peak_ = 0;
+  uint32_t wireless_clipped_samples_ = 0;
+  uint64_t wireless_last_read_ms_ = 0;
+  uint64_t wireless_longest_gap_ms_ = 0;
 };
 
 }  // namespace kernel
